@@ -1,0 +1,19 @@
+mcx-diffusion
+Copyright 2026 The mcx-diffusion authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes software derived from the following projects, which remain under
+their own licenses (texts in LICENSES/):
+
+* AnyTop (https://github.com/Anytop2025/Anytop) -- MIT License,
+  Copyright (c) 2022 Guy Tevet. LICENSES/AnyTop-MIT.txt
+  Model, diffusion and data-handling code descends from this project.
+
+* guided-diffusion (https://github.com/openai/guided-diffusion) -- MIT License,
+  Copyright (c) 2021 OpenAI. LICENSES/guided-diffusion-MIT.txt
+  mcx_diffusion/diffusion/gaussian_diffusion.py, mcx_diffusion/diffusion/respace.py
+
+* PyTorch3D (https://github.com/facebookresearch/pytorch3d) -- BSD License,
+  Copyright (c) Facebook, Inc. and its affiliates. LICENSES/PyTorch3D-BSD.txt
+  mcx_diffusion/utils/rotation_conversions.py

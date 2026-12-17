@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+# weights and outputs are never committed
+*.pt
+*.pth
+*.safetensors
+*.npy
+*.npz
+*.glb
+!tests/data/*.glb
+outputs/

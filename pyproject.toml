@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcx-diffusion"
+dynamic = ["version"]
+description = "Inference for a diffusion model that generates motion for arbitrary skeletons"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+mcx-generate = "mcx_diffusion.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "mcx_diffusion.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["mcx_diffusion*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

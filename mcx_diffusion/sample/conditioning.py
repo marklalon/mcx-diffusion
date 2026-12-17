@@ -1,0 +1,330 @@
+"""Everything that goes into ``model_kwargs['y']`` besides the reference.
+
+* ``create_condition`` -- the per-species structural condition (skeleton,
+  rest pose, joint-name embeddings, canonical frame stats), collated exactly
+  as the training loader collates it.
+* ``_resolve_action_condition`` / ``_wrap_action_label_cfg`` -- the
+  ``--action_label`` prompt as word-slot ids into the checkpoint's own frozen
+  vocabulary, and the optional classifier-free guidance around it.
+* ``_resolve_species_code_override`` -- ``--species_tags``, a species code
+  from the checkpoint's descriptor table replacing the species' own
+  ``species_code``.
+"""
+import sys
+
+import numpy as np
+
+from mcx_diffusion.data.reference import REST_GEOM_COLUMNS, rest_geometry
+from mcx_diffusion.data.tensors import truebones_batch_collate
+from mcx_diffusion.data.canonical_features import (
+    CANONICAL_FEATURE_SPACE,
+    get_canonical_global_stats,
+    mark_canonical_cond_entry,
+)
+from mcx_diffusion.data.dataset_tags import (
+    check_species_tags,
+    parse_species_tags,
+)
+from mcx_diffusion.data.joint_struct_features import (
+    build_joint_struct_features,
+)
+from mcx_diffusion.data.species_descriptor_table import species_code
+from mcx_diffusion.model.cfg_sampler import ClassifierFreeActionModel
+
+
+def _parse_species_tags(raw):
+    """``--species_tags`` -> tags in sidecar form, or ``[]`` when not given.
+
+    Uses the sidecar's own parser, so a hand-typed ``quadruped; chibi striding``
+    reaches T5 as the same text a registered species was encoded from, and a
+    descriptor with the wrong slot count fails here instead of being encoded.
+    """
+    tags = parse_species_tags(str(raw or ''))
+    if tags:
+        check_species_tags(tags, '--species_tags')
+    return list(tags)
+
+
+def _resolve_species_code_override(args, cond_dict, object_type, species_table):
+    """``--species_tags`` -> a ``[species_code_dim]`` species code, or ``None``.
+
+    Restyles the target species' motion descriptor with a row of the
+    checkpoint's precomputed descriptor table. No T5 runs here: a combination
+    the table lacks is refused, because the weights never saw its vector.
+    """
+    species_tags = _parse_species_tags(getattr(args, 'species_tags', ''))
+    if not species_tags:
+        return None
+
+    try:
+        species_code_override = species_code(species_table, species_tags, '--species_tags')
+    except ValueError as exc:
+        sys.exit(f'ERROR: {exc}')
+    default_text = ' '.join(
+        (cond_dict[object_type].get('species_emb_meta') or {}).get('embedding_text', '').split()
+    )
+    print(
+        f"[generate] species descriptor for '{object_type}' overridden: "
+        f"'{default_text}' -> '{' '.join(species_tags)}'"
+    )
+    return species_code_override
+
+
+def _resolve_action_condition(args):
+    """Resolve ``--action_label`` into the model's slot condition.
+
+    Returns ``None`` when no label was requested (the model then falls back to its
+    learned unconditional embedding), otherwise a dict carrying the label text
+    and the word-level ids the model assembles its slot channels from.
+    No T5 runs here and no sidecar is read: the frozen word vectors live in the
+    checkpoint, so a generated clip is conditioned on exactly the table the
+    weights were trained against.
+
+    Only the action label and its slots condition generation. Length priors
+    match the label across all stored groups.
+    """
+    label = str(getattr(args, 'action_label', '') or '').strip()
+    if not label:
+        return None
+
+    from mcx_diffusion.data.action_label_conditioning_contract import (
+        action_label_slots,
+    )
+    from mcx_diffusion.data.motion_labels import (
+        ActionLabelError,
+        canonical_action_label,
+        parse_action_label,
+    )
+
+    # Labels are exact controlled tokens. An unrecognized one is a HARD ERROR,
+    # not a pass-through: there is no synonym translation any more, and letting
+    # free text through would sample from wherever T5 puts an out-of-distribution
+    # sentence while looking like it worked.
+    #
+    # A recognizable prompt is still REWRITTEN to its canonical spelling -- it is
+    # the string the model fitted, and the one recorded next to the sample -- but
+    # the rewrite may only reorder NON-HEAD words: directions bind next to their
+    # modifiers follow the heads and direction words go last. Head-word order is kept as
+    # given: the first head word outweighs any later one in the head slot,
+    # so reordering them would change the condition; the corpus spells one
+    # word set one way, and the prompt's order is the caller's call.
+    try:
+        tokens = parse_action_label(label)
+    except ActionLabelError as exc:
+        sys.exit(f"ERROR: --action_label {exc}")
+    canonical = canonical_action_label(tokens)
+    if canonical != label:
+        print(
+            f"[generate] --action_label '{label}' -> '{canonical}' "
+            f"(canonical spelling: head words in the order given, then "
+            f"modifiers in vocabulary order, then directions; "
+            f"this is the string the model trained on)"
+        )
+        label = canonical
+        # Re-parse so the word order handed to the model is the canonical one.
+        # Only non-head words moved and every slot pools as a set within
+        # itself, so this changes no condition; it keeps generation emitting
+        # exactly what the loader emits for the same label.
+        tokens = parse_action_label(label)
+
+    if getattr(args, 'auto_direction', 'auto') != 'off':
+        from mcx_diffusion.utils.action_direction_prior import complete_direction, load_direction_prior
+        from mcx_diffusion.data.motion_labels import DIRECTION_VOCAB
+        if not any(word in DIRECTION_VOCAB for word in tokens):
+            prior = load_direction_prior(getattr(args, 'model_path', ''))
+            if prior is None and getattr(args, 'model_path', ''):
+                print('[generate] no saved direction statistics; keeping the label as written.')
+            completed, decision = complete_direction(label, prior, getattr(args, 'seed', 0))
+            if decision is not None:
+                print(f"[generate] auto direction: {label!r} -> {completed!r} "
+                      f"(coverage {decision['coverage']:.1%}; "
+                      f"candidate probabilities {decision['candidates']})")
+                label = completed
+                tokens = parse_action_label(label)
+
+    # The same contract function the loader calls, so the sampler cannot hand
+    # the model a slot assignment training never produced.
+    slots = action_label_slots(tokens)
+    return {
+        'action_label': label,
+        'action_slots': {
+            'word_ids': np.asarray(slots['word_ids'], dtype=np.int64),
+            'slot_ids': np.asarray(slots['slot_ids'], dtype=np.int64),
+            'word_mask': np.asarray(slots['word_mask'], dtype=np.bool_),
+        },
+    }
+
+
+def cfg_switch_timestep(args):
+    """The step where the CFG wrappers hand over to the detail scale: the noise
+    level of ``CFG_SWITCH`` on the unshifted schedule, so a checkpoint trained
+    with ``--noise_schedule_shift`` guides the same noise range as one without."""
+    from mcx_diffusion.diffusion.gaussian_diffusion import get_named_beta_schedule, matching_shifted_timestep
+    steps = int(args.diffusion_steps)
+    switch_t = ClassifierFreeActionModel.CFG_SWITCH * steps
+    shift = float(getattr(args, 'noise_schedule_shift', 1.0))
+    shift_min = getattr(args, 'noise_schedule_shift_min', None)
+    if shift == 1.0 and shift_min in (None, 1.0):
+        return switch_t
+    return matching_shifted_timestep(
+        get_named_beta_schedule(args.noise_schedule, steps),
+        get_named_beta_schedule(args.noise_schedule, steps, shift=shift, shift_min=shift_min),
+        switch_t,
+    )
+
+
+def _wrap_action_label_cfg(model, args, action_condition):
+    """Wrap the denoiser in action-label CFG, or hand it back untouched.
+
+    ``--action_label_cfg_scale 1.0`` (the default) returns ``model`` itself, so the
+    common path keeps exactly one model forward per diffusion step. Any other scale
+    needs both halves of the CFG contract to exist -- a prompt to guide toward, and
+    a checkpoint that trained the null condition -- so both are checked here rather
+    than silently costing 2x for a guidance term that is identically zero.
+    """
+    raw_scale = getattr(args, 'action_label_cfg_scale', None)
+    # NOT `or 1.0`: 0.0 is a meaningful scale (pure unconditional sample).
+    scale = 1.0 if raw_scale is None else float(raw_scale)
+    if scale == 1.0:
+        return model
+    if scale < 0.0:
+        sys.exit(
+            f"ERROR: --action_label_cfg_scale must be >= 0, got {scale}. A negative "
+            "scale extrapolates AWAY from the prompt."
+        )
+    if action_condition is None:
+        sys.exit(
+            "ERROR: --action_label_cfg_scale needs --action_label. With no prompt both "
+            "CFG passes are the same unconditional forward, so the guidance term is "
+            "exactly zero and sampling would only cost twice as much."
+        )
+    # Restored from the checkpoint's args.json by parse_and_load_from_model,
+    # so this reads how the weights were actually trained, never a CLI override.
+    drop_prob = float(getattr(args, 'action_label_cfg_drop_prob', 0.0) or 0.0)
+    if drop_prob <= 0.0:
+        sys.exit(
+            "ERROR: --action_label_cfg_scale needs an unconditional mode to guide away "
+            "from, but this checkpoint was trained with --action_label_cfg_drop_prob 0, "
+            "so it never saw the null condition. Sample with --action_label_cfg_scale 1.0, "
+            "or retrain with a non-zero drop probability."
+        )
+    switch_t = cfg_switch_timestep(args)
+    print(
+        f"[generate] action-label CFG: scale={scale:g} on "
+        f"{action_condition['action_label']!r} (high-noise steps t >= {switch_t:g}; "
+        f"2 model forwards per step there, 1 on the detail steps)"
+    )
+    return ClassifierFreeActionModel(model, scale, args.diffusion_steps, switch_t=switch_t)
+
+
+def _coerce_loop_flag(flag):
+    """One ``is_loop`` bool from a batch-level or per-species ``loop`` value.
+
+    ``create_condition`` takes the RESOLVED condition, so the ``--loop`` mode
+    strings are refused rather than read as truthiness -- ``bool('off')`` is
+    ``True``, which would silently turn an explicit open window into a loop.
+    ``'auto'`` is refused too: it is a request to resolve the mode against the
+    reference/corpus first (``sample.output_lengths.resolve_loop_condition``).
+    """
+    if isinstance(flag, bool):
+        return flag
+    if isinstance(flag, str):
+        mode = flag.strip().lower()
+        if mode in ('on', 'true', '1', 'yes'):
+            return True
+        if mode in ('off', 'false', '0', 'no', ''):
+            return False
+        if mode == 'auto':
+            raise ValueError(
+                "create_condition: loop='auto' is unresolved -- resolve it with "
+                "sample.output_lengths.resolve_loop_condition and pass the bool."
+            )
+        raise ValueError(f"create_condition: loop={flag!r} is not 'on'/'off' or a bool")
+    raise TypeError(f"create_condition: loop must be a bool or one of 'on'/'off', got {type(flag).__name__}")
+
+
+def create_condition(object_types, cond_dict, n_frames, max_joints, feature_len, loop=False, action_condition=None, species_code_override=None):
+    """Build model_kwargs for a batch of object_types.
+
+    action_condition: {'action_label', 'action_slots'} applied
+        to every object in the batch, or None for unconditional generation.
+    species_code_override: [species_code_dim] vector replacing the bound species_code for all objects.
+    loop: ask for a closed window -- one bool for the whole batch, or one per
+        object_type.
+    """
+    if isinstance(loop, (list, tuple)):
+        if len(loop) != len(object_types):
+            raise ValueError(
+                f"create_condition: {len(loop)} loop flags for {len(object_types)} object_types"
+            )
+        loop_flags = [_coerce_loop_flag(flag) for flag in loop]
+    else:
+        loop_flags = [_coerce_loop_flag(loop)] * len(object_types)
+    batches = list()
+    # One entry per species, not per sample: the structural descriptors are a pure
+    # function of the cond entry, and this is the same builder the dataset caches
+    # at construction -- a second implementation here would silently condition
+    # generation on something training never saw.
+    joint_struct_by_object = {}
+    for object_type, is_loop in zip(object_types, loop_flags):
+        if object_type not in cond_dict:
+            available = ', '.join(sorted(cond_dict.keys()))
+            raise KeyError(
+                f"Unknown object_type '{object_type}'. Available object types in cond file: {available}"
+            )
+        batch = list()
+        mark_canonical_cond_entry(cond_dict[object_type])
+        parents = cond_dict[object_type]['parents']
+        n_joints = len(parents)
+        rest_geom = rest_geometry(cond_dict[object_type])[:, REST_GEOM_COLUMNS]
+        joint_relations = cond_dict[object_type]['joint_relations']
+        joints_graph_dist = cond_dict[object_type]['joints_graph_dist']
+        offsets = cond_dict[object_type]['offsets']
+        joints_names_embs = cond_dict[object_type]['joints_names_embs']
+        batch.append(np.zeros((n_frames, n_joints, feature_len)))
+        batch.append(n_frames)
+        batch.append(parents)
+        batch.append(rest_geom)
+        batch.append(offsets)
+        batch.append(joints_graph_dist)
+        batch.append(joint_relations)
+        batch.append(object_type)
+        batch.append(joints_names_embs)
+        batch.append(max_joints)
+        metadata = {
+            'is_loop': is_loop,
+            'translation_root_index': cond_dict[object_type].get('translation_root_index', 0),
+        }
+        if 'species_code' in cond_dict[object_type]:
+            metadata['species_code'] = cond_dict[object_type]['species_code']
+        if species_code_override is not None:
+            metadata['species_code'] = species_code_override
+        if action_condition is not None:
+            metadata['action_label'] = action_condition['action_label']
+            metadata['action_slots'] = action_condition['action_slots']
+        batch.append(metadata)
+        batch.append(object_type)
+        canonical_stats = get_canonical_global_stats(cond_dict[object_type])
+        if canonical_stats is None:
+            raise KeyError(
+                f"cond entry {object_type!r} is missing canonical_feature_mean/"
+                "canonical_feature_std; re-run preprocessing to write them."
+            )
+        canonical_mean, canonical_std = canonical_stats
+        batch.append({
+            # The canonical stats travel in y for the y-only decoders, as in
+            # training -- the collate stacks them per sample. Decoding the sample
+            # back to physical still uses the full cond entry, not y.
+            'canonical_feature_mean': canonical_mean,
+            'canonical_feature_std': canonical_std,
+            'rest_pose_physical': cond_dict[object_type]['rest_pose'],
+            'rest_pos_ric_hml': cond_dict[object_type]['rest_pos_ric_hml'],
+            'joint_struct': joint_struct_by_object.setdefault(
+                object_type,
+                build_joint_struct_features(cond_dict[object_type], source=str(object_type)),
+            ),
+            'feature_space': cond_dict[object_type].get('feature_space', CANONICAL_FEATURE_SPACE),
+        })
+        batches.append(batch)
+
+    return truebones_batch_collate(batches)
